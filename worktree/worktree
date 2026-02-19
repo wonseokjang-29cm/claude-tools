@@ -1,0 +1,615 @@
+#!/usr/bin/env node
+
+const { execSync, spawn } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+
+// Self-install dependencies to ~/.local/lib/worktree
+const LIB_DIR = path.join(os.homedir(), '.local', 'lib', 'worktree');
+const NODE_MODULES = path.join(LIB_DIR, 'node_modules');
+
+function ensureDeps() {
+  if (!fs.existsSync(path.join(NODE_MODULES, '@inquirer/prompts'))) {
+    console.log('Installing dependencies (first run)...');
+    fs.mkdirSync(LIB_DIR, { recursive: true });
+    execSync('npm install --save @inquirer/prompts chalk@4', { cwd: LIB_DIR, stdio: 'inherit' });
+  }
+}
+
+// Handle --uninstall before loading deps
+if (process.argv.includes('--uninstall')) {
+  fs.rmSync(LIB_DIR, { recursive: true, force: true });
+  fs.unlinkSync(__filename);
+  console.log('✅ worktree uninstalled');
+  process.exit(0);
+}
+
+ensureDeps();
+const { select, input, confirm } = require(path.join(NODE_MODULES, '@inquirer/prompts'));
+const chalk = require(path.join(NODE_MODULES, 'chalk'));
+
+const EDITORS = [
+  { name: 'Antigravity', commands: ['agy', 'antigravity'], macApp: 'Antigravity.app' },
+  { name: 'Cursor', commands: ['cursor'], macApp: 'Cursor.app' },
+  { name: 'VS Code', commands: ['code'], macApp: 'Visual Studio Code.app' },
+];
+
+function resolveEditorCmd(editor) {
+  for (const cmd of editor.commands) {
+    try {
+      execSync(`which ${cmd}`, { stdio: 'pipe' });
+      return cmd;
+    } catch { /* not in PATH */ }
+  }
+  if (editor.macApp) {
+    for (const cmd of editor.commands) {
+      const binPath = `/Applications/${editor.macApp}/Contents/Resources/app/bin/${cmd}`;
+      if (fs.existsSync(binPath)) return binPath;
+    }
+  }
+  return null;
+}
+
+function getAvailableEditors() {
+  return EDITORS
+    .map(e => ({ ...e, resolved: resolveEditorCmd(e) }))
+    .filter(e => e.resolved);
+}
+
+function formatAge(gitAge) {
+  if (!gitAge) return '';
+  const m = gitAge.match(/^(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago$/);
+  if (!m) return gitAge;
+  const units = { second: 's', minute: 'm', hour: 'h', day: 'd', week: 'w', month: 'mo', year: 'y' };
+  return `${m[1]}${units[m[2]] || m[2]}`;
+}
+
+function stripAnsi(str) {
+  return str.replace(/\x1B\[[0-9;]*m/g, '');
+}
+
+function detectPackageManager(dir) {
+  const lockFiles = [
+    { file: 'pnpm-lock.yaml', cmd: 'pnpm install' },
+    { file: 'yarn.lock', cmd: 'yarn install' },
+    { file: 'package-lock.json', cmd: 'npm install' },
+    { file: 'bun.lockb', cmd: 'bun install' },
+  ];
+  for (const { file, cmd } of lockFiles) {
+    if (fs.existsSync(path.join(dir, file))) return cmd;
+  }
+  return null;
+}
+
+class WorktreeManager {
+  constructor() {
+    this.repoRoot = null;
+  }
+
+  detectRepoRoot() {
+    try {
+      this.repoRoot = execSync('git rev-parse --show-toplevel', { encoding: 'utf-8' }).trim();
+      return true;
+    } catch {
+      console.log(chalk.red('\n  This is not a git repository.\n'));
+      return false;
+    }
+  }
+
+  getRepoName() {
+    return path.basename(this.repoRoot);
+  }
+
+  getWorktrees() {
+    const output = execSync('git worktree list --porcelain', {
+      cwd: this.repoRoot,
+      encoding: 'utf-8',
+    });
+
+    const worktrees = [];
+    let current = {};
+
+    for (const line of output.split('\n')) {
+      if (line.startsWith('worktree ')) {
+        current = { path: line.replace('worktree ', '') };
+      } else if (line.startsWith('HEAD ')) {
+        current.head = line.replace('HEAD ', '').substring(0, 7);
+      } else if (line.startsWith('branch ')) {
+        current.branch = line.replace('branch refs/heads/', '');
+      } else if (line === 'bare') {
+        current.bare = true;
+      } else if (line === 'detached') {
+        current.branch = '(detached)';
+      } else if (line === '') {
+        if (current.path) {
+          current.isMain = current.path === this.repoRoot;
+          worktrees.push(current);
+        }
+        current = {};
+      }
+    }
+
+    return worktrees;
+  }
+
+  getWorktreeDetails(wt) {
+    const cwd = wt.path;
+    const details = { ...wt };
+
+    // Status: staged(+), modified(!), untracked(?)
+    try {
+      const status = execSync('git status --porcelain', { cwd, encoding: 'utf-8' });
+      const lines = status.split('\n').filter(Boolean);
+      details.staged = lines.some(l => /^[AMDR]/.test(l));
+      details.modified = lines.some(l => /^.[MD]/.test(l));
+      details.untracked = lines.some(l => /^\?\?/.test(l));
+    } catch { /* skip */ }
+
+    // HEAD± (ahead/behind upstream)
+    try {
+      const counts = execSync('git rev-list --left-right --count HEAD...@{upstream}', { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+      const [ahead, behind] = counts.split(/\s+/).map(Number);
+      details.headAhead = ahead;
+      details.headBehind = behind;
+    } catch { /* no upstream */ }
+
+    // main± (ahead/behind main)
+    try {
+      const counts = execSync('git rev-list --left-right --count HEAD...main', { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+      const [ahead, behind] = counts.split(/\s+/).map(Number);
+      details.mainAhead = ahead;
+      details.mainBehind = behind;
+    } catch { /* skip */ }
+
+    // Remote tracking
+    try {
+      details.upstream = execSync('git rev-parse --abbrev-ref @{upstream}', { cwd, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+    } catch { /* no remote */ }
+
+    // Age (last commit)
+    try {
+      details.age = execSync('git log -1 --format=%cr', { cwd, encoding: 'utf-8' }).trim();
+    } catch { /* skip */ }
+
+    return details;
+  }
+
+  async openInEditor(targetDir) {
+    const available = getAvailableEditors();
+    if (available.length === 0) {
+      console.log(chalk.yellow('\n  No editors found. Install Antigravity, Cursor, or VS Code.\n'));
+      return;
+    }
+
+    let editor;
+    if (available.length === 1) {
+      editor = available[0];
+    } else {
+      try {
+        editor = await select({
+          message: 'Open with:',
+          choices: available.map(e => ({ name: e.name, value: e })),
+        });
+      } catch (error) {
+        if (error.name === 'ExitPromptError') return;
+        throw error;
+      }
+    }
+
+    const child = spawn(editor.resolved, [targetDir], { detached: true, stdio: 'ignore' });
+    child.on('error', () => {});
+    child.unref();
+    console.log(chalk.green(`\n  Opened ${editor.name}!\n`));
+  }
+
+  sanitizeBranchName(branch) {
+    return branch.replace(/\//g, '-').replace(/[^a-zA-Z0-9_-]/g, '');
+  }
+
+  async showMainMenu() {
+    console.log(chalk.green.bold('\n  🌳 Git Worktree Manager\n'));
+    console.log(chalk.gray(`  repo: ${this.repoRoot}\n`));
+
+    try {
+      const action = await select({
+        message: 'What would you like to do?',
+        choices: [
+          { name: '🆕  Create new worktree', value: 'create' },
+          { name: '📋  List worktrees', value: 'list' },
+          { name: '💻  Open Editor in worktree', value: 'vscode' },
+          { name: '🗑️   Delete worktree', value: 'delete' },
+          { name: '👋  Exit', value: 'exit' },
+        ],
+      });
+      return action;
+    } catch (error) {
+      if (error.name === 'ExitPromptError') {
+        return 'exit';
+      }
+      throw error;
+    }
+  }
+
+  async createWorktree() {
+    console.log(chalk.green.bold('\n  Create New Worktree\n'));
+
+    let branchName;
+    try {
+      branchName = await input({
+        message: 'Branch name (e.g. feat/M29CEF-2560):',
+        validate: (value) => {
+          if (!value.trim()) return 'Branch name is required';
+          return true;
+        },
+      });
+    } catch (error) {
+      if (error.name === 'ExitPromptError') return;
+      throw error;
+    }
+
+    branchName = branchName.trim();
+
+    const sanitized = this.sanitizeBranchName(branchName);
+    const repoName = this.getRepoName();
+    const worktreeDir = path.join(path.dirname(this.repoRoot), `${repoName}-${sanitized}`);
+
+    console.log(chalk.gray(`\n  Directory: ${worktreeDir}\n`));
+
+    // Check if branch exists
+    let branchExists = false;
+    try {
+      execSync(`git rev-parse --verify ${branchName}`, {
+        cwd: this.repoRoot,
+        stdio: 'pipe',
+      });
+      branchExists = true;
+    } catch {
+      // branch doesn't exist
+    }
+
+    let branchMode;
+    try {
+      if (branchExists) {
+        branchMode = await select({
+          message: `Branch "${branchName}" already exists. What to do?`,
+          choices: [
+            { name: 'Use existing branch', value: 'existing' },
+            { name: 'Cancel', value: 'cancel' },
+          ],
+        });
+      } else {
+        branchMode = await select({
+          message: `Branch "${branchName}" does not exist. What to do?`,
+          choices: [
+            { name: 'Create new branch (from current HEAD)', value: 'new' },
+            { name: 'Cancel', value: 'cancel' },
+          ],
+        });
+      }
+    } catch (error) {
+      if (error.name === 'ExitPromptError') return;
+      throw error;
+    }
+
+    if (branchMode === 'cancel') return;
+
+    // Create worktree
+    try {
+      const cmd = branchMode === 'new'
+        ? `git worktree add -b ${branchName} "${worktreeDir}"`
+        : `git worktree add "${worktreeDir}" ${branchName}`;
+      console.log(chalk.gray(`\n  $ ${cmd}\n`));
+      execSync(cmd, { cwd: this.repoRoot, stdio: 'inherit' });
+      console.log(chalk.green('\n  Worktree created successfully!\n'));
+    } catch (error) {
+      console.log(chalk.red(`\n  Failed to create worktree: ${error.message}\n`));
+      return;
+    }
+
+    // Install dependencies (auto-detect package manager)
+    const installCmd = detectPackageManager(worktreeDir);
+    if (installCmd) {
+      let runInstall = false;
+      try {
+        runInstall = await confirm({
+          message: `Run ${installCmd}?`,
+          default: true,
+        });
+      } catch (error) {
+        if (error.name === 'ExitPromptError') {
+          runInstall = false;
+        } else {
+          throw error;
+        }
+      }
+
+      if (runInstall) {
+        console.log(chalk.gray(`\n  $ ${installCmd}\n`));
+        try {
+          execSync(installCmd, { cwd: worktreeDir, stdio: 'inherit' });
+          console.log(chalk.green('\n  Dependencies installed!\n'));
+        } catch {
+          console.log(chalk.yellow(`\n  ${installCmd} failed. You can run it manually later.\n`));
+        }
+      }
+    }
+
+    // Open Editor
+    await this.openInEditor(worktreeDir);
+
+    // Open Claude Code
+    let openClaude = false;
+    try {
+      openClaude = await confirm({
+        message: 'Open Claude Code in this worktree?',
+        default: true,
+      });
+    } catch (error) {
+      if (error.name === 'ExitPromptError') {
+        openClaude = false;
+      } else {
+        throw error;
+      }
+    }
+
+    if (openClaude) {
+      console.log(chalk.cyan.bold(`\n  Starting Claude Code in ${worktreeDir}\n`));
+      try {
+        const child = spawn('claude', [], { cwd: worktreeDir, stdio: 'inherit' });
+        await new Promise((resolve) => child.on('close', resolve));
+      } catch {
+        console.log(chalk.yellow('\n  Could not start Claude Code. Run manually:'));
+        console.log(chalk.white(`     cd ${worktreeDir} && claude\n`));
+        await this.waitForKey();
+      }
+    }
+  }
+
+  async listWorktrees() {
+    console.log(chalk.green.bold('\n  Worktree List\n'));
+
+    const worktrees = this.getWorktrees();
+    const cwd = process.cwd();
+    const detailed = worktrees.map(wt => this.getWorktreeDetails(wt));
+    const currentPath = this.repoRoot;
+
+    // Build row data
+    const rows = detailed.map(wt => {
+      const isCurrent = wt.path === currentPath;
+      const prefix = isCurrent ? chalk.yellow('@') : chalk.white('+');
+
+      // Branch
+      const branchName = wt.branch || '(detached)';
+      const branchCol = isCurrent ? chalk.yellow(branchName) : chalk.cyan(branchName);
+
+      // Status: +(staged) !(modified) ?(untracked)
+      let statusParts = [];
+      if (wt.staged) statusParts.push(chalk.green('+'));
+      if (wt.modified) statusParts.push(chalk.red('!'));
+      if (wt.untracked) statusParts.push(chalk.gray('?'));
+      const statusCol = statusParts.join('') || chalk.gray('_');
+
+      // HEAD± (ahead/behind upstream)
+      let headParts = [];
+      if (wt.headAhead > 0) headParts.push(chalk.green(`+${wt.headAhead}`));
+      if (wt.headBehind > 0) headParts.push(chalk.red(`-${wt.headBehind}`));
+      const headCol = headParts.join(' ') || '';
+
+      // main± (ahead/behind main)
+      let mainParts = [];
+      if (wt.mainAhead > 0) mainParts.push(chalk.green(`↑${wt.mainAhead}`));
+      if (wt.mainBehind > 0) mainParts.push(chalk.red(`↓${wt.mainBehind}`));
+      const mainCol = mainParts.join(' ') || '';
+
+      // Remote
+      const remoteCol = wt.upstream ? chalk.green('↑') : '';
+
+      // Path: "." for current, relative path for others
+      let pathStr;
+      if (isCurrent) {
+        pathStr = '.';
+      } else {
+        pathStr = path.relative(cwd, wt.path) || wt.path;
+      }
+      const pathCol = chalk.white(pathStr);
+
+      // Commit
+      const commitCol = wt.head ? chalk.gray(wt.head) : '';
+
+      // Age
+      const ageCol = wt.age ? chalk.gray(formatAge(wt.age)) : '';
+
+      return { prefix, branchCol, statusCol, headCol, mainCol, remoteCol, pathCol, commitCol, ageCol, branchName, pathStr };
+    });
+
+    // Calculate column widths
+    const colWidths = {
+      branch: Math.max(6, ...rows.map(r => r.branchName.length)),
+      status: Math.max(6, ...rows.map(r => stripAnsi(r.statusCol).length)),
+      head: Math.max(5, ...rows.map(r => stripAnsi(r.headCol).length)),
+      main: Math.max(5, ...rows.map(r => stripAnsi(r.mainCol).length)),
+      remote: Math.max(7, ...rows.map(r => stripAnsi(r.remoteCol).length)),
+      path: Math.max(4, ...rows.map(r => r.pathStr.length)),
+      commit: Math.max(6, ...rows.map(r => stripAnsi(r.commitCol).length)),
+    };
+
+    // Helper: pad a colored string based on its visible length
+    const padCol = (colored, width) => {
+      const visible = stripAnsi(colored).length;
+      return colored + ' '.repeat(Math.max(0, width - visible));
+    };
+
+    // Header
+    const header = chalk.gray(
+      `  ${'  '} ${
+        'Branch'.padEnd(colWidths.branch)}  ${
+        'Status'.padEnd(colWidths.status)}  ${
+        'HEAD±'.padEnd(colWidths.head)}  ${
+        'main±'.padEnd(colWidths.main)}  ${
+        'Remote↕'.padEnd(colWidths.remote)}  ${
+        'Path'.padEnd(colWidths.path)}  ${
+        'Commit'.padEnd(colWidths.commit)}  Age`
+    );
+    console.log(header);
+
+    // Rows
+    for (const r of rows) {
+      const line = `  ${r.prefix} ${
+        padCol(r.branchCol, colWidths.branch)}  ${
+        padCol(r.statusCol, colWidths.status)}  ${
+        padCol(r.headCol, colWidths.head)}  ${
+        padCol(r.mainCol, colWidths.main)}  ${
+        padCol(r.remoteCol, colWidths.remote)}  ${
+        padCol(r.pathCol, colWidths.path)}  ${
+        padCol(r.commitCol, colWidths.commit)}  ${r.ageCol}`;
+      console.log(line);
+    }
+
+    console.log('');
+    await this.waitForKey();
+  }
+
+  async openVSCode() {
+    console.log(chalk.green.bold('\n  Open Editor\n'));
+
+    const worktrees = this.getWorktrees().filter((w) => !w.isMain);
+
+    if (worktrees.length === 0) {
+      console.log(chalk.yellow('  No additional worktrees found.\n'));
+      await this.waitForKey();
+      return;
+    }
+
+    let selected;
+    try {
+      selected = await select({
+        message: 'Select worktree to open:',
+        choices: [
+          ...worktrees.map((wt) => ({
+            name: `${wt.branch || '(detached)'} → ${wt.path}`,
+            value: wt.path,
+          })),
+          { name: '← Back', value: 'back' },
+        ],
+      });
+    } catch (error) {
+      if (error.name === 'ExitPromptError') return;
+      throw error;
+    }
+
+    if (selected === 'back') return;
+
+    await this.openInEditor(selected);
+
+    await this.waitForKey();
+  }
+
+  async deleteWorktree() {
+    console.log(chalk.green.bold('\n  Delete Worktree\n'));
+
+    const worktrees = this.getWorktrees().filter((w) => !w.isMain);
+
+    if (worktrees.length === 0) {
+      console.log(chalk.yellow('  No additional worktrees found.\n'));
+      await this.waitForKey();
+      return;
+    }
+
+    let selected;
+    try {
+      selected = await select({
+        message: 'Select worktree to delete:',
+        choices: [
+          ...worktrees.map((wt) => ({
+            name: `${wt.branch || '(detached)'} → ${wt.path}`,
+            value: { path: wt.path, branch: wt.branch },
+          })),
+          { name: '← Back', value: 'back' },
+        ],
+      });
+    } catch (error) {
+      if (error.name === 'ExitPromptError') return;
+      throw error;
+    }
+
+    if (selected === 'back') return;
+
+    const { path: wtPath, branch: wtBranch } = selected;
+    const branchMsg = wtBranch ? ` + branch "${wtBranch}"` : '';
+
+    let confirmed = false;
+    try {
+      confirmed = await confirm({
+        message: `Delete worktree${branchMsg}?`,
+        default: false,
+      });
+    } catch (error) {
+      if (error.name === 'ExitPromptError') return;
+      throw error;
+    }
+
+    if (!confirmed) return;
+
+    console.log(chalk.gray('\n  Deleting worktree (this may take a moment)...\n'));
+    try {
+      execSync(`rm -rf "${wtPath}"`, { stdio: 'ignore' });
+      execSync(`git worktree prune`, { cwd: this.repoRoot, stdio: 'inherit' });
+
+      if (wtBranch) {
+        try {
+          execSync(`git branch -D ${wtBranch}`, { cwd: this.repoRoot, stdio: 'pipe' });
+          console.log(chalk.green(`\n  Worktree deleted + branch "${wtBranch}" deleted!\n`));
+        } catch {
+          console.log(chalk.green('\n  Worktree deleted!'));
+          console.log(chalk.yellow(`  Branch "${wtBranch}" could not be deleted (may be merged or protected).\n`));
+        }
+      } else {
+        console.log(chalk.green('\n  Worktree deleted!\n'));
+      }
+    } catch (error) {
+      console.log(chalk.red(`\n  Failed to delete worktree: ${error.message}\n`));
+    }
+
+    await this.waitForKey();
+  }
+
+  async waitForKey() {
+    try {
+      await input({ message: chalk.gray('Press Enter to continue...') });
+    } catch {
+      // ignore ExitPromptError
+    }
+  }
+
+  async run() {
+    if (!this.detectRepoRoot()) {
+      process.exit(1);
+    }
+
+    while (true) {
+      const action = await this.showMainMenu();
+
+      switch (action) {
+        case 'create':
+          await this.createWorktree();
+          break;
+        case 'list':
+          await this.listWorktrees();
+          break;
+        case 'vscode':
+          await this.openVSCode();
+          break;
+        case 'delete':
+          await this.deleteWorktree();
+          break;
+        case 'exit':
+          console.log(chalk.gray('\n  Bye! 👋\n'));
+          process.exit(0);
+      }
+    }
+  }
+}
+
+const manager = new WorktreeManager();
+manager.run();

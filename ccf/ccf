@@ -1,0 +1,44 @@
+#!/bin/bash
+
+# ccf - Claude Code + fzf: git repo 선택 후 iTerm2 새 탭에서 claude code 실행
+
+if [[ "$1" == "--uninstall" ]]; then
+  rm -f ~/bin/ccf
+  rm -f ~/.ccfrc
+  echo "✅ ccf 삭제 완료"
+  exit 0
+fi
+
+if [[ "$1" == "--help" || "$1" == "-h" ]]; then
+  echo "ccf - Claude Code + fzf를 이용한 repo 선택 및 실행"
+  echo ""
+  echo "사용법:"
+  echo "  ccf              repo 선택 후 Claude Code 실행"
+  echo "  ccf --uninstall  ccf 제거"
+  echo "  ccf --help       도움말"
+  echo ""
+  echo "설정: ~/.ccfrc"
+  echo "  SEARCH_DIRS=(~/projects ~/work ~/Documents)"
+  exit 0
+fi
+
+SEARCH_DIRS=(~)
+[ -f ~/.ccfrc ] && source ~/.ccfrc
+
+REPO=$(find "${SEARCH_DIRS[@]}" -maxdepth 3 -name ".git" -type d 2>/dev/null \
+  | sed 's/\/.git$//' \
+  | sort \
+  | fzf --prompt="Select repo > " --height=40% --reverse)
+
+[ -z "$REPO" ] && exit 0
+
+osascript -e "
+tell application \"iTerm2\"
+    tell current window
+        create tab with default profile
+        tell current session
+            write text \"cd '$REPO' && claude\"
+        end tell
+    end tell
+end tell
+"
